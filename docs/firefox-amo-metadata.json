@@ -1,0 +1,5 @@
+{
+  "version": {
+    "approval_notes": "Built on Ubuntu Linux (ubuntu-latest) with Node.js 24 and pnpm 12.6.0. Extract the attached sources archive and run: pnpm install --frozen-lockfile && pnpm compile && pnpm build:firefox. The reproducible extension output is generated in .output/firefox-mv3/. lib/export-files.ts dynamically imports only the bundled browser.runtime.getURL('/pdf-export.js') module built from entrypoints/pdf-export.ts when the user chooses PDF export."
+  }
+}

@@ -1,0 +1,144 @@
+name: Publish browser extensions
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      browser:
+        description: Target store to submit
+        type: choice
+        default: all
+        options:
+          - all
+          - chrome
+          - firefox
+      dry_run:
+        description: Validate credentials and packages without uploading or submitting
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  chrome:
+    name: Publish Chrome
+    if: github.event_name == 'push' || inputs.browser == 'all' || inputs.browser == 'chrome'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb928dbb4e90d06cc86 # v6
+        with:
+          version: 12.6.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check types
+        run: pnpm compile
+
+      - name: Build and verify Chrome extension
+        run: pnpm zip:chrome
+
+      - name: Upload Chrome extension ZIP
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          path: .output/*-chrome.zip
+          include-hidden-files: true
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Submit Chrome extension
+        run: node scripts/submit-store.mjs chrome
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          CHROME_EXTENSION_ID: kojmnadbjhoiecplakmbdmoedgfkkfie
+          CHROME_PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
+          CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL: ${{ secrets.CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL }}
+          CHROME_SERVICE_ACCOUNT_PRIVATE_KEY: ${{ secrets.CHROME_SERVICE_ACCOUNT_PRIVATE_KEY }}
+
+  firefox:
+    name: Publish Firefox
+    if: github.event_name == 'push' || inputs.browser == 'all' || inputs.browser == 'firefox'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb928dbb4e90d06cc86 # v6
+        with:
+          version: 12.6.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check types
+        run: pnpm compile
+
+      - name: Build and verify Firefox extension
+        run: pnpm zip:firefox
+
+      - name: Lint Firefox manifest and bundled code
+        run: pnpm exec web-ext lint --source-dir .output/firefox-mv3
+        env:
+          NO_UPDATE_NOTIFIER: '1'
+
+      - name: Rebuild Firefox review sources
+        run: pnpm verify:firefox-sources
+
+      - name: Upload Firefox extension ZIP
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          path: .output/*-firefox.zip
+          include-hidden-files: true
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Firefox review sources
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          path: .output/*-firefox-sources.zip
+          include-hidden-files: true
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Submit Firefox extension
+        run: node scripts/submit-store.mjs firefox
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          FIREFOX_EXTENSION_ID: chatpick@yl.do
+          FIREFOX_JWT_ISSUER: ${{ secrets.FIREFOX_JWT_ISSUER }}
+          FIREFOX_JWT_SECRET: ${{ secrets.FIREFOX_JWT_SECRET }}

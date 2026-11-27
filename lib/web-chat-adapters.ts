@@ -25,6 +25,8 @@ export function createDotsChatAdapter(): WebChatAdapter | null {
     const id = location.pathname.match(route)?.[1];
     return id ? 'dots:' + id : null;
   };
+  const nodeIds = new WeakMap<Element, number>();
+  let nextNodeId = 0;
   const rows = (self: boolean) => Array.from(document.querySelectorAll<HTMLElement>(
     '.thread-pane article.message-row[data-message-id]' + (self ? '.self' : ':not(.self)')
   )).filter(node => !node.closest('aside, nav, [role="dialog"], [hidden], [aria-hidden="true"]'));
@@ -32,7 +34,14 @@ export function createDotsChatAdapter(): WebChatAdapter | null {
   return {
     name: 'ChatGPT', conversationId,
     users: () => rows(true), answers: () => rows(false),
-    messageId: node => `${conversationId()}:${node.getAttribute('data-message-id')}:${node.classList.contains('self') ? 'user' : 'assistant'}`,
+    messageId: node => {
+      let id = node.getAttribute('data-message-id');
+      if (!id) {
+        if (!nodeIds.has(node)) nodeIds.set(node, ++nextNodeId);
+        id = 'node-' + nodeIds.get(node);
+      }
+      return `${conversationId()}:${id}:${node.classList.contains('self') ? 'user' : 'assistant'}`;
+    },
     order: () => null,
     text: node => roots(node).map(root => root.textContent || '').join(' ').replace(/\s+/g, ' ').trim(),
     userRoots: roots, answerRoots: roots,

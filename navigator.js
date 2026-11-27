@@ -492,6 +492,9 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     return t.slice(0, 300);
   }
 
+  const isSyntheticNodeId = (id) => typeof id === 'string' && /:node-\d+:(?:user|assistant)$/.test(id);
+  const isPlaceholderText = (text) => text === PLACEHOLDER || text === label('placeholder');
+
   // 每个已渲染提问独立映射到目录；虚拟化后的消息不一定连续。
   function getWindow() {
     const msgs = getUserMessages();
@@ -499,14 +502,16 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     const byId = new Map(entries.flatMap((entry, i) => entry.messageId ? [[entry.messageId, i]] : []));
     const ids = msgs.map(messageIdOf);
     const known = ids.map((id) => id && byId.has(id) ? byId.get(id) : -1);
+    const claimed = new Set(known.filter((i) => i >= 0));
     const offset = known.some((i) => i >= 0) ? -1 : locateKeys(keys);
     const indices = msgs.map((msg, k) => {
       if (known[k] >= 0) return isVirtualSite && entries[known[k]].key !== keys[k] ? -1 : known[k];
+      const remembered = entries.findIndex((entry, i) => !claimed.has(i) && entry.userNode === msg &&
+        (entry.key === keys[k] || isSyntheticNodeId(entry.messageId) || isPlaceholderText(entry.text)));
+      if (remembered >= 0) { claimed.add(remembered); return remembered; }
       if (ids[k] && entries.length && entries.every((entry) => entry.messageId)) return -1;
-      const remembered = entries.findIndex((entry) => entry.userNode === msg);
-      if (remembered >= 0) return remembered;
-      const matches = entries.flatMap((entry, i) => entry.key === keys[k] ? [i] : []);
-      if (matches.length === 1) return matches[0];
+      const matches = entries.flatMap((entry, i) => !claimed.has(i) && entry.key === keys[k] ? [i] : []);
+      if (matches.length === 1) { claimed.add(matches[0]); return matches[0]; }
       if (offset >= 0 && msgs.length > 1 && keys.every((key, n) => entries[offset + n]?.key === key)) return offset + k;
       return -1;
     });
@@ -1777,6 +1782,97 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     setActive(idx);
   }
 
+  function reconcileDomEntries(msgs, keys, texts, ids, local = false) {
+    const orders = adapter ? msgs.map(node => adapter.order(node)) : msgs.map(() => null);
+    const scrollTops = msgs.map(contentScrollTop);
+    const matched = new Array(msgs.length).fill(-1);
+    const matchKind = new Array(msgs.length).fill(0);
+    const claimed = new Set();
+
+    msgs.forEach((node, k) => {
+      if (adapter) currentVirtualRows.add(node);
+      if (!ids[k]) return;
+      const index = entries.findIndex((entry, i) => !claimed.has(i) && entry.messageId === ids[k]);
+      if (index >= 0) { matched[k] = index; matchKind[k] = 1; claimed.add(index); }
+    });
+
+    msgs.forEach((node, k) => {
+      if (matched[k] >= 0 || !ids[k]) return;
+      const index = entries.findIndex((entry, i) => !claimed.has(i) && entry.userNode === node &&
+        (entry.key === keys[k] || isSyntheticNodeId(entry.messageId) || isPlaceholderText(entry.text)));
+      if (index >= 0) { matched[k] = index; matchKind[k] = 2; claimed.add(index); }
+    });
+
+    const allDisconnected = !entries.some(entry => entry.userNode?.isConnected);
+    msgs.forEach((node, k) => {
+      if (matched[k] >= 0 || !ids[k]) return;
+      let prev = -1;
+      for (let p = k - 1; p >= 0; p--) if (matched[p] >= 0) { prev = matched[p]; break; }
+      let next = entries.length;
+      for (let q = k + 1; q < msgs.length; q++) if (matched[q] >= 0) { next = matched[q]; break; }
+      if (prev >= next) return;
+
+      let candidate = -1;
+      const prevReplaced = k > 0 && matched[k - 1] >= 0 && matchKind[k - 1] >= 2;
+      if (orders[k] !== null) {
+        for (let i = prev + 1; i < next; i++) {
+          const entry = entries[i];
+          if (!claimed.has(i) && !entry.userNode?.isConnected && entry.key === keys[k] && entry.order === orders[k]) {
+            candidate = i; break;
+          }
+        }
+        if (candidate < 0) {
+          for (let i = prev + 1; i < next; i++) {
+            const entry = entries[i];
+            if (claimed.has(i) || entry.userNode?.isConnected || entry.key !== keys[k]) continue;
+            const afterReplaced = prevReplaced && k > 0 && matched[k - 1] === i - 1 &&
+              (!Number.isFinite(entries[i + 1]?.order) || orders[k] < entries[i + 1].order || !entries[i + 1]?.userNode?.isConnected);
+            if (isSyntheticNodeId(entry.messageId) || afterReplaced) {
+              candidate = i; break;
+            }
+          }
+        }
+      } else {
+        for (let i = prev + 1; i < next; i++) {
+          const entry = entries[i];
+          if (claimed.has(i) || entry.userNode?.isConnected || entry.key !== keys[k]) continue;
+          const closeScroll = Number.isFinite(entry.scrollTop) && Math.abs(entry.scrollTop - scrollTops[k]) < 180;
+          const afterReplaced = (prevReplaced || isSyntheticNodeId(entry.messageId)) && k > 0 && matched[k - 1] === i - 1 &&
+            (!Number.isFinite(entries[i + 1]?.scrollTop) || scrollTops[k] < entries[i + 1].scrollTop || !entries[i + 1]?.userNode?.isConnected);
+          const fullSyntheticMatch = isSyntheticNodeId(entry.messageId) && allDisconnected && entries.length === msgs.length &&
+            entries.every((item, n) => item.key === keys[n]) && i === k;
+          if (closeScroll || afterReplaced || fullSyntheticMatch) { candidate = i; break; }
+        }
+      }
+      if (candidate >= 0) { matched[k] = candidate; matchKind[k] = 3; claimed.add(candidate); }
+    });
+
+    matched.forEach((index, k) => {
+      if (index < 0) return;
+      const existing = entries[index];
+      if (existing.key !== keys[k]) { existing.sections = []; existing.domSections = []; }
+      Object.assign(existing, {
+        key: keys[k], text: texts[k], messageId: ids[k], userNode: msgs[k], scrollTop: scrollTops[k],
+        ...(adapter ? { order: orders[k] } : {}),
+      });
+    });
+
+    msgs.forEach((node, k) => {
+      if (matched[k] >= 0 || !ids[k]) return;
+      const entry = {
+        key: keys[k], text: texts[k], messageId: ids[k], userNode: node, scrollTop: scrollTops[k],
+        ...(adapter ? { order: orders[k] } : { local }),
+      };
+      const next = orders[k] === null
+        ? entries.find(candidate => candidate.userNode?.isConnected &&
+            node.compareDocumentPosition(candidate.userNode) & Node.DOCUMENT_POSITION_FOLLOWING) ||
+          (!adapter ? entries.find(candidate => Number.isFinite(candidate.scrollTop) && candidate.scrollTop > scrollTops[k]) : null)
+        : null;
+      entries.splice(next ? entries.indexOf(next) : entries.length, 0, entry);
+    });
+    if (adapter && entries.every(entry => entry.order !== null)) entries.sort((a, b) => a.order - b.order);
+  }
+
   function refreshToc() {
     if (!tocEl) return;
     const id = getConvId();
@@ -1804,42 +1900,91 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
       // 已知消息按 ID 合并；附件文字差异不能变成额外问题。
       if (adapter) {
         // Stable IDs and ordering also cover disjoint windows in virtualized chats.
+        reconcileDomEntries(msgs, keys, texts, ids, false);
+      } else if (isVirtualSite) {
+        const matched = new Array(msgs.length).fill(-1);
+        const claimed = new Set();
+        msgs.forEach((_, k) => {
+          if (!ids[k]) return;
+          const index = entries.findIndex((entry, i) => !claimed.has(i) && entry.messageId === ids[k]);
+          if (index >= 0) { matched[k] = index; claimed.add(index); }
+        });
         msgs.forEach((node, k) => {
-          currentVirtualRows.add(node);
-          const existing = entries.find(entry => entry.messageId === ids[k]);
-          if (existing) {
-            if (existing.key !== keys[k]) { existing.sections = []; existing.domSections = []; }
-            Object.assign(existing, { key: keys[k], text: texts[k], userNode: node, order: adapter.order(node), scrollTop: contentScrollTop(node) });
-          } else {
-            const entry = { key: keys[k], text: texts[k], messageId: ids[k], userNode: node, order: adapter.order(node), scrollTop: contentScrollTop(node) };
-            // Without an absolute provider ordinal, mounted neighbors anchor new
-            // rows. Do not renumber cached questions using a sparse DOM index.
-            const next = entry.order === null ? entries.find(candidate =>
-              candidate.userNode?.isConnected && node.compareDocumentPosition(candidate.userNode) & Node.DOCUMENT_POSITION_FOLLOWING) : null;
-            entries.splice(next ? entries.indexOf(next) : entries.length, 0, entry);
+          if (matched[k] >= 0 || !ids[k]) return;
+          const index = entries.findIndex((entry, i) => !claimed.has(i) && entry.userNode === node &&
+            (entry.key === keys[k] || entry.local || isPlaceholderText(entry.text)));
+          if (index >= 0) { matched[k] = index; claimed.add(index); }
+        });
+        msgs.forEach((node, k) => {
+          if (matched[k] >= 0 || !ids[k]) return;
+          const turnIndex = virtualTurnIndex(node);
+          if (Number.isFinite(turnIndex)) {
+            const index = entries.findIndex((entry, i) => !claimed.has(i) && !entry.userNode?.isConnected &&
+              (isClaude || entry.local) && entry.key === keys[k] && entry.turnIndex === turnIndex);
+            if (index >= 0) { matched[k] = index; claimed.add(index); }
+            return;
+          }
+          if (!isDeepseek) return;
+          let prev = -1;
+          for (let p = k - 1; p >= 0; p--) if (matched[p] >= 0) { prev = matched[p]; break; }
+          let next = entries.length;
+          for (let q = k + 1; q < msgs.length; q++) if (matched[q] >= 0) { next = matched[q]; break; }
+          if (prev >= next) return;
+          const scrollTop = contentScrollTop(node);
+          const candidates = [];
+          for (let i = prev + 1; i < next; i++) {
+            const entry = entries[i];
+            if (!claimed.has(i) && !entry.userNode?.isConnected && entry.key === keys[k] &&
+              (!Number.isFinite(entry.scrollTop) || Math.abs(entry.scrollTop - scrollTop) < 180)) {
+              candidates.push(i);
+            }
+          }
+          if (candidates.length === 1) { matched[k] = candidates[0]; claimed.add(candidates[0]); }
+        });
+        matched.forEach((index, k) => {
+          if (index < 0) return;
+          const existing = entries[index];
+          const turnIndex = virtualTurnIndex(msgs[k]);
+          if (existing.key !== keys[k]) {
+            existing.key = keys[k]; existing.text = texts[k]; existing.sections = []; existing.domSections = []; existing.local = true;
+          }
+          if (existing.local || Number.isFinite(turnIndex)) existing.messageId = ids[k];
+          if (Number.isFinite(turnIndex)) existing.turnIndex = turnIndex;
+          existing.userNode = msgs[k];
+        });
+        msgs.forEach((node, k) => {
+          if (matched[k] >= 0 || !ids[k]) return;
+          const turnIndex = virtualTurnIndex(node);
+          entries.push({ key: keys[k], text: texts[k], messageId: ids[k], turnIndex, local: true, userNode: node });
+        });
+        entries.sort((a, b) => (Number.isFinite(a.turnIndex) ? a.turnIndex : Infinity) - (Number.isFinite(b.turnIndex) ? b.turnIndex : Infinity));
+      } else if (apiOk && ids.some(Boolean)) {
+        const claimed = new Set(known.filter((i) => i >= 0));
+        msgs.forEach((node, k) => {
+          if (known[k] >= 0 || !ids[k]) return;
+          const scrollTop = contentScrollTop(node);
+          let index = entries.findIndex((entry, i) => !claimed.has(i) && entry.local && entry.userNode === node &&
+            (entry.key === keys[k] || isPlaceholderText(entry.text)));
+          if (index < 0) {
+            index = entries.findIndex((entry, i) => !claimed.has(i) && entry.local && !entry.userNode?.isConnected &&
+              entry.key === keys[k] && Number.isFinite(entry.scrollTop) && Math.abs(entry.scrollTop - scrollTop) < 180);
+          }
+          if (index >= 0) {
+            const existing = entries[index];
+            existing.messageId = ids[k];
+            existing.userNode = node;
+            existing.scrollTop = scrollTop;
+            byId.set(ids[k], index);
+            known[k] = index;
+            claimed.add(index);
           }
         });
-        if (entries.every(entry => entry.order !== null)) entries.sort((a, b) => a.order - b.order);
-      } else if (isVirtualSite) {
-        msgs.forEach((node, k) => {
-          const turnIndex = virtualTurnIndex(node);
-          if (!ids[k]) return;
-          const existing = entries.find((entry) => entry.messageId === ids[k]);
-          if (existing) {
-            if (existing.key !== keys[k]) {
-              existing.key = keys[k]; existing.text = texts[k]; existing.sections = []; existing.domSections = []; existing.local = true;
-            }
-            existing.userNode = node;
-          } else entries.push({ key: keys[k], text: texts[k], messageId: ids[k], turnIndex, local: true, userNode: node });
-        });
-        entries.sort((a, b) => a.turnIndex - b.turnIndex);
-      } else if (apiOk && ids.some(Boolean)) {
         const lastKnown = known.findLastIndex((i) => i >= 0);
         if (lastKnown < 0 || known[lastKnown] === entries.length - 1) {
           for (let k = lastKnown + 1; k < msgs.length; k++) {
             if (ids[k] && !byId.has(ids[k])) {
               byId.set(ids[k], entries.length);
-              entries.push({ key: keys[k], text: texts[k], messageId: ids[k], local: true });
+              entries.push({ key: keys[k], text: texts[k], messageId: ids[k], userNode: msgs[k], scrollTop: contentScrollTop(msgs[k]), local: true });
             }
           }
         }
@@ -1847,15 +1992,7 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
         // Failed API reads still retain disjoint observed windows by identity.
         // Mounted neighbors anchor their order; cached scroll positions cover
         // windows with no overlapping question, including older history.
-        msgs.forEach((node, k) => {
-          if (!ids[k] || entries.some(entry => entry.messageId === ids[k])) return;
-          const scrollTop = contentScrollTop(node);
-          const next = entries.find(entry => entry.userNode?.isConnected &&
-            node.compareDocumentPosition(entry.userNode) & Node.DOCUMENT_POSITION_FOLLOWING) ||
-            entries.find(entry => Number.isFinite(entry.scrollTop) && entry.scrollTop > scrollTop);
-          entries.splice(next ? entries.indexOf(next) : entries.length, 0,
-            { key: keys[k], text: texts[k], messageId: ids[k], userNode: node, scrollTop, local: true });
-        });
+        reconcileDomEntries(msgs, keys, texts, ids, true);
       } else {
         mergeKeys(keys, texts, !apiOk, apiOk, ids);
       }

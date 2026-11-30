@@ -192,6 +192,11 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
   let previousConvId = null;
   let currentVirtualRows = new WeakSet();
   let turnIndices = new Map();
+  let turnAliases = new Map();
+  let deepseekPath = [];
+  let deepseekRoles = new Map();
+  let deepseekSections = new Map();
+  let deepseekDirectionAligned = false;
 
   function normKey(text) {
     return text.replace(/\s+/g, '').slice(0, 40);
@@ -384,25 +389,67 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     }
     path.reverse();
     const out = [];
-    turnIndices = new Map();
+    deepseekPath = path.map(message => String(message.message_id));
+    deepseekRoles = new Map();
+    deepseekSections = new Map();
+    deepseekDirectionAligned = false;
     path.forEach((message, turnIndex) => {
       const messageId = deepseekMessageId(message.message_id);
-      turnIndices.set(messageId, turnIndex);
+      deepseekRoles.set(messageId, message.role);
       const user = message.role === 'USER';
       const raw = (message.fragments || []).filter((fragment) => user ? fragment.type === 'REQUEST' : ['RESPONSE', 'TEMPLATE_RESPONSE'].includes(fragment.type))
         .map((fragment) => typeof fragment.content === 'string' ? fragment.content : '').join('\n');
       if (user) {
         const text = raw.replace(/\s+/g, ' ').trim() || PLACEHOLDER;
         out.push({ key: normKey(text), text: text.slice(0, 300), messageId, turnIndex, local: false, sections: [] });
-      } else if (message.role === 'ASSISTANT' && out.length) out[out.length - 1].sections.push(...markdownSections(raw, messageId));
+      } else if (message.role === 'ASSISTANT') deepseekSections.set(messageId, markdownSections(raw, messageId));
     });
-    return out;
+    rebuildDeepseekMappings();
+    return rebuildDeepseekEntries(out);
+  }
+
+  function rebuildDeepseekMappings() {
+    turnIndices = new Map();
+    turnAliases = new Map();
+    deepseekPath.forEach((rawId, turnIndex) => {
+      const messageId = deepseekMessageId(rawId);
+      turnIndices.set(messageId, turnIndex);
+      const numericId = Number(rawId);
+      if (!Number.isSafeInteger(numericId)) return;
+      const alias = `${deepseekRoles.get(messageId)}:${Math.abs(numericId)}`;
+      if (!turnAliases.has(alias)) turnAliases.set(alias, messageId);
+      else if (turnAliases.get(alias) !== messageId) turnAliases.set(alias, null);
+    });
+  }
+
+  function rebuildDeepseekEntries(entries) {
+    const byId = new Map(entries.map(entry => [entry.messageId, entry]));
+    const pathIds = new Set(deepseekPath.map(rawId => deepseekMessageId(rawId)));
+    const ordered = [];
+    let currentUser = null;
+    deepseekPath.forEach(rawId => {
+      const messageId = deepseekMessageId(rawId);
+      const role = deepseekRoles.get(messageId);
+      if (role === 'USER') {
+        currentUser = byId.get(messageId) || null;
+        if (!currentUser) return;
+        currentUser.turnIndex = turnIndices.get(messageId);
+        currentUser.sections = [];
+        ordered.push(currentUser);
+      } else if (role === 'ASSISTANT' && currentUser) {
+        currentUser.sections.push(...(deepseekSections.get(messageId) || []));
+      }
+    });
+    return ordered.concat(entries.filter(entry => !pathIds.has(entry.messageId)));
   }
 
   function virtualTurnIndex(node) {
     if (isClaude) return Number(node.closest(CLAUDE_ROW)?.getAttribute('data-index'));
     const row = node.closest(DEEPSEEK_ROW);
-    return turnIndices.get(messageIdOf(node)) ?? Number(row?.getAttribute('data-virtual-list-item-key'));
+    const indexed = turnIndices.get(messageIdOf(node));
+    if (indexed !== undefined) return indexed;
+    const key = Number(row?.getAttribute('data-virtual-list-item-key'));
+    return Number.isFinite(key) ? Math.abs(key) : NaN;
   }
   // </pure>
 
@@ -532,8 +579,19 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
   function messageIdOf(node) {
     if (adapter) return adapter.messageId(node);
     if (isDeepseek) {
-      const key = node.closest(DEEPSEEK_ROW)?.getAttribute('data-virtual-list-item-key');
-      return key ? deepseekMessageId(key) : undefined;
+      const row = node.closest(DEEPSEEK_ROW);
+      const key = row?.getAttribute('data-virtual-list-item-key');
+      if (!key) return undefined;
+      const messageId = deepseekMessageId(key);
+      if (turnIndices.has(messageId)) return messageId;
+      const role = row.querySelector('.ds-assistant-message-main-content') ? 'ASSISTANT'
+        : row.querySelector('.ds-collapsible-text') ? 'USER' : null;
+      const numericKey = Number(key);
+      if (role && Number.isSafeInteger(numericKey)) {
+        const alias = turnAliases.get(`${role}:${Math.abs(numericKey)}`);
+        if (alias) return alias;
+      }
+      return messageId;
     }
     if (isClaude) {
       const index = node.closest(CLAUDE_ROW)?.getAttribute('data-index');
@@ -824,6 +882,23 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     return res.json();
   }
 
+  function alignDeepseekHistory(list, messages = getUserMessages()) {
+    if (deepseekDirectionAligned) return list;
+    const listIndices = new Map(list.map((entry, index) => [entry.messageId, index]));
+    const indices = messages.map(messageIdOf).map(messageId => listIndices.get(messageId)).filter(Number.isFinite);
+    if (indices.length < 2) return list;
+    const ascending = indices.every((index, i) => i === 0 || index > indices[i - 1]);
+    const descending = indices.every((index, i) => i === 0 || index < indices[i - 1]);
+    if (!ascending && !descending) return list;
+    deepseekDirectionAligned = true;
+    if (ascending) return list;
+    deepseekPath.reverse();
+    rebuildDeepseekMappings();
+    list.forEach(entry => { entry.domSections = undefined; });
+    hideSections(true);
+    return rebuildDeepseekEntries(list);
+  }
+
   async function loadApi() {
     if (adapter) return;
     if (apiLoading || !convId) return;
@@ -836,7 +911,8 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     try {
       const data = await readHistory(id, request.signal);
       if (seq !== loadSeq || id !== convId) return;
-      const list = isDeepseek ? extractDeepseekMessages(data) : isClaude ? extractClaudeMessages(data) : extractUserMessages(data);
+      let list = isDeepseek ? extractDeepseekMessages(data) : isClaude ? extractClaudeMessages(data) : extractUserMessages(data);
+      if (isDeepseek && list.length) list = alignDeepseekHistory(list);
       if (seq === loadSeq && id === convId && list.length) {
         const previous = entries;
         const historyIds = new Set(list.map(entry => entry.messageId));
@@ -890,6 +966,11 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     }
     currentVirtualRows = new WeakSet();
     turnIndices = new Map();
+    turnAliases = new Map();
+    deepseekPath = [];
+    deepseekRoles = new Map();
+    deepseekSections = new Map();
+    deepseekDirectionAligned = false;
     convId = id;
     entries = [];
     lastOffset = 0;
@@ -1886,6 +1967,7 @@ export function startNavigator(motion = {}, adapter = null, exporter = null, ini
     // 首次加载先显示完整骨架，接口完成后一次呈现目录；失败再用页面内容。
     if (!apiLoading || entries.length) {
       const msgs = getUserMessages();
+      if (isDeepseek && apiOk) entries = alignDeepseekHistory(entries, msgs);
       const texts = msgs.map(getMsgText);
       const keys = texts.map(normKey);
       const ids = msgs.map(messageIdOf);

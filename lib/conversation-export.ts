@@ -26,6 +26,35 @@ function branch(items: RecordData[], leaf: unknown, key: string, parent: string)
   return { path: path.reverse(), partial: !['null', 'undefined', '0', '00000000-0000-0000-0000-000000000000'].includes(id) };
 }
 
+function alignDeepseekTranscript(messages: TranscriptMessage[], rendered: { role: 'user' | 'assistant'; id: string }[]) {
+  const byId = new Map<string, number>();
+  const aliases = new Map<string, number | null>();
+  messages.forEach((message, index) => {
+    byId.set(message.id, index);
+    const numericId = Number(message.id);
+    if (!Number.isSafeInteger(numericId)) return;
+    const alias = `${message.role}:${Math.abs(numericId)}`;
+    if (!aliases.has(alias)) aliases.set(alias, index);
+    else if (aliases.get(alias) !== index) aliases.set(alias, null);
+  });
+  const indices: number[] = [];
+  for (const node of rendered) {
+    const rawId = node.id.split(':').at(-1) || '';
+    let index = byId.get(rawId);
+    if (index === undefined) {
+      const numericId = Number(rawId);
+      if (Number.isSafeInteger(numericId)) {
+        const alias = aliases.get(`${node.role}:${Math.abs(numericId)}`);
+        if (typeof alias === 'number') index = alias;
+      }
+    }
+    if (index !== undefined) indices.push(index);
+  }
+  if (indices.length < 2) return;
+  const descending = indices.every((index, i) => i === 0 || index < indices[i - 1]!);
+  if (descending) messages.reverse();
+}
+
 export function historyTranscript(provider: string, input: unknown): { title: string; messages: TranscriptMessage[]; partial: boolean } {
   const data = input as RecordData;
   const messages: TranscriptMessage[] = [];
@@ -212,6 +241,7 @@ export function attachConversationExport(box: HTMLElement, context: ExportContex
       }
       if (controller.signal.aborted || id !== context.conversationId() || !alive) return;
       const current = context.nodes();
+      if (result && context.provider === 'DeepSeek') alignDeepseekTranscript(result.messages, current);
       if (!result) result = { title: '', partial: true, messages: current.map(m => ({ id: m.id, role: m.role, markdown: m.roots.map(domMarkdown).filter(Boolean).join('\n\n') })).filter(m => m.markdown) };
       if (!result.messages.length) throw new Error('empty');
       // A streaming page remains explicitly partial even if its history response is older.
